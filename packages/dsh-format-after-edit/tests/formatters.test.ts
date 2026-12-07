@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply, lineDiff, noteFor, planFor, runPlan } from '../src/index.ts'
+import { lineDiff, planFor, resolveOnPath, runPlan } from '../src/formatters.ts'
+import { apply as applyPlugin, noteFor } from '../src/index.ts'
 import { matchesAny } from '../src/shared/glob.ts'
 
 const ALL = ['prettier', 'biome', 'dprint', 'ruff', 'black', 'gofmt', 'rustfmt', 'clang-format']
@@ -96,7 +97,7 @@ test('post-execute formats the edited file and appends a note', async () => {
   try {
     let listener: ((...a: any[]) => Promise<any>) | undefined
     const ctx = { on: (_e: string, fn: typeof listener) => { listener = fn }, logger: { warn() {} } }
-    apply(ctx as never, { formatters: ALL, custom: [], ignore: ['**/node_modules/**'], tools: ['write', 'edit'], timeoutMs: 10_000, reportChanges: true, reportErrors: true } as never)
+    applyPlugin(ctx as never, { formatters: ALL, custom: [], ignore: ['**/node_modules/**'], tools: ['write', 'edit'], timeoutMs: 10_000, reportChanges: true, reportErrors: true } as never)
     const exec = { name: 'edit', arguments: { file_path: 'src/a.ts', old_string: 'x', new_string: 'x' }, agent: { session: { header: { cwd: ws } } } }
     const ok = { isError: false, value: null, content: [{ type: 'text', text: 'Edited src/a.ts' }] }
     const decision = await listener!(exec, ok, async () => ({ kind: 'accept' }))
@@ -121,14 +122,30 @@ test('planFor finds config for forward-slash absolute paths and skips paths outs
 
     let listener: ((...a: any[]) => Promise<any>) | undefined
     const ctx = { on: (_e: string, fn: typeof listener) => { listener = fn }, logger: { warn() {} } }
-    apply(ctx as never, { formatters: ALL, custom: [], ignore: [], tools: ['write', 'edit'], timeoutMs: 10_000, reportChanges: true, reportErrors: true } as never)
-    const exec = { name: 'edit', arguments: { file_path: join(outside, 'b.ts') }, agent: { session: { header: { cwd: ws } } } }
+    applyPlugin(ctx as never, { formatters: ALL, custom: [], ignore: [], tools: ['write', 'edit'], timeoutMs: 10_000, reportChanges: true, reportErrors: true } as never)
+    const exec = { name: 'edit', arguments: { file_path: join(outside, 'b.ts'), old_string: 'b', new_string: 'b' }, agent: { session: { header: { cwd: ws } } } }
     const ok = { isError: false, value: null, content: [{ type: 'text', text: 'ok' }] }
     const decision = await listener!(exec, ok, async () => ({ kind: 'accept' }))
     assert.equal(decision.content, undefined, 'outside-workspace edits are not formatted')
     assert.equal(readFileSync(join(outside, 'b.ts'), 'utf8'), "let b  = 'c'\n")
+    assert.equal(planFor(join(outside, 'b.ts'), ws, ALL, [{ files: ['*.ts'], command: 'fmt {file}' }], matchesAny), undefined)
   } finally {
     rmSync(ws, { recursive: true, force: true })
     rmSync(outside, { recursive: true, force: true })
+  }
+})
+
+test('custom formatter preserves $ in filenames and resolveOnPath ignores directories', () => {
+  const ws = workspace({ 'src/routes/$page.ts': '', 'bin/fakefmt/keep': '' })
+  const prevPath = process.env.PATH
+  try {
+    const file = join(ws, 'src/routes/$page.ts')
+    const plan = planFor(file, ws, ALL, [{ files: ['**/*.ts'], command: 'fmt {file}' }], matchesAny)
+    assert.ok(plan?.shell?.includes('$page.ts'), `expected literal $page.ts in: ${plan?.shell}`)
+    process.env.PATH = join(ws, 'bin')
+    assert.equal(resolveOnPath('fakefmt'), undefined)
+  } finally {
+    process.env.PATH = prevPath
+    rmSync(ws, { recursive: true, force: true })
   }
 })

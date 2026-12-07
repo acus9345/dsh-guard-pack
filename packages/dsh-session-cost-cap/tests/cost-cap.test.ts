@@ -54,6 +54,15 @@ test('charge counts disjoint cacheReadTokens when totalTokens is absent and cach
   assert.ok(Math.abs(c.usd! - (1000 * 0.1 + 50 * 2) / 1e6) < 1e-12)
 })
 
+test('charge counts disjoint cacheReadTokens <= inputTokens and cacheWriteTokens when totalTokens is absent', () => {
+  const c = charge('my-model', { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 500, cacheWriteTokens: 200 }, { 'my-model': { input: 1, output: 2, cachedInput: 0.1 } })
+  assert.equal(c.tokens, 1800)
+  assert.ok(Math.abs(c.usd! - (1200 * 1 + 500 * 0.1 + 100 * 2) / 1e6) < 1e-12)
+  const nanSafe = charge('my-model', { inputTokens: Number.NaN, outputTokens: 10 }, { 'my-model': { input: 1, output: 2 } })
+  assert.equal(nanSafe.tokens, 10)
+  assert.ok(Math.abs(nanSafe.usd! - (10 * 2) / 1e6) < 1e-12)
+})
+
 // A minimal stand-in for DSH: collects listeners and lets the test fire events.
 function harness(config: Partial<Record<keyof typeof defaults, unknown>> = {}) {
   const handlers: Record<string, (...args: any[]) => any> = {}
@@ -74,9 +83,9 @@ function harness(config: Partial<Record<keyof typeof defaults, unknown>> = {}) {
       handlers['agent/assistant-stream']!({ agent: a, frame: { type: 'chunk', attemptId: id, chunk: { type: 'usage', usage: { inputTokens, outputTokens } } } })
       handlers['agent/assistant-stream']!({ agent: a, frame: { type: 'end', attemptId: id, outcome: { kind: 'committed' } } })
     },
-    async tool(a: object) {
+    async tool(a: object, nextDecision: object = { kind: 'allow' }) {
       const exec = { name: 'bash', arguments: {}, agent: a }
-      const decision = await handlers['tools/pre-execute']!(exec, async () => ({ kind: 'allow' }))
+      const decision = await handlers['tools/pre-execute']!(exec, async () => nextDecision)
       return { exec, decision }
     },
     async after(exec: object, result: object = { isError: false, value: null, content: [{ type: 'text', text: 'ok' }] }) {
@@ -134,6 +143,17 @@ test('subagent spend counts toward the parent; token caps and unpriced models', 
   assert.equal((await h.tool(parent)).decision.kind, 'deny')
   assert.match(h.warnings[0]!, /no price known for model %s.*mystery-model$/)
   assert.equal((await h.tool(h.agent('unrelated'))).decision.kind, 'allow')
+})
+
+test('ask mode does not override a downstream deny or cancel decision', async () => {
+  const h = harness({ mode: 'ask' })
+  const a = h.agent('s3')
+  await h.spend(a, 'm', 1_100_000, 0) // $1.10
+  const denied = await h.tool(a, { kind: 'deny', reason: 'blocked by secret guard' })
+  assert.deepEqual(denied.decision, { kind: 'deny', reason: 'blocked by secret guard' })
+  await h.after(denied.exec, { isError: true, error: { message: 'blocked by secret guard' }, content: [] })
+  const next = await h.tool(a)
+  assert.equal(next.decision.kind, 'ask', 'downstream deny must not extend the budget')
 })
 
 test('Config defaults', () => {

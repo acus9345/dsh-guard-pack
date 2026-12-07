@@ -4,9 +4,9 @@
  * tool is installed locally or on PATH; nothing is ever downloaded.
  */
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 export const FORMATTERS = ['prettier', 'biome', 'dprint', 'ruff', 'black', 'gofmt', 'rustfmt', 'clang-format'] as const
 export type FormatterId = typeof FORMATTERS[number]
@@ -101,7 +101,11 @@ export function resolveOnPath(name: string): string | undefined {
     if (dir === '') continue
     for (const ext of exts) {
       const candidate = join(dir, name + ext)
-      if (existsSync(candidate)) return candidate
+      try {
+        if (statSync(candidate).isFile()) return candidate
+      } catch {
+        // Missing or unreadable candidate; try the next extension.
+      }
     }
   }
   return undefined
@@ -127,11 +131,12 @@ export function planFor(
   custom: readonly CustomFormatter[] = [],
   matches: (rel: string, globs: readonly string[]) => boolean = () => false,
 ): Plan | undefined {
-  const rel = relative(root, absFile).split(sep).join('/')
+  const rel = relative(resolve(root), resolve(absFile)).split(sep).join('/')
+  if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return undefined
   for (const c of custom) {
     if (matches(rel, c.files)) {
       const quoted = process.platform === 'win32' ? `"${absFile}"` : `'${absFile.replace(/'/g, `'\\''`)}'`
-      return { formatter: 'custom', file: '', args: [], shell: c.command.includes('{file}') ? c.command.replaceAll('{file}', quoted) : `${c.command} ${quoted}`, cwd: root }
+      return { formatter: 'custom', file: '', args: [], shell: c.command.includes('{file}') ? c.command.replaceAll('{file}', () => quoted) : `${c.command} ${quoted}`, cwd: root }
     }
   }
   const ext = extname(absFile).toLowerCase()

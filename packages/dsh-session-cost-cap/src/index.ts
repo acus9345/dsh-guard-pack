@@ -161,6 +161,8 @@ export function apply(ctx: Context, config: Config): void {
     if (state.fraction < 1) return next()
     const text = capText(state, cfg.mode)
     if (cfg.mode === 'deny') return { kind: 'deny', reason: text }
+    const downstream = await next()
+    if (downstream.kind !== 'allow') return downstream
     asked.add(exec)
     return {
       kind: 'ask',

@@ -27,6 +27,8 @@ export interface Charge {
   tokens: number
 }
 
+const nonNeg = (n: number | undefined): number => (typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0)
+
 /**
  * Price one model call.
  * @param model - model id the call used.
@@ -35,12 +37,15 @@ export interface Charge {
  * @returns dollars (undefined when the model has no known price) and total tokens.
  */
 export function charge(model: string, usage: UsageLike, overrides: Readonly<Record<string, Price>> = {}): Charge {
-  const cached = Math.max(0, usage.cacheReadTokens ?? 0)
-  let input = Math.max(0, usage.inputTokens)
-  const output = Math.max(0, usage.outputTokens)
-  // Some providers count cache reads inside inputTokens, others report them separately.
-  // A total that only adds up with the cache reads included — or cached exceeding input when total is absent — means they were separate.
-  if (cached > 0 && (usage.totalTokens !== undefined ? usage.totalTokens >= input + output + cached : cached > input)) input += cached
+  const cached = nonNeg(usage.cacheReadTokens)
+  const cacheWrite = nonNeg(usage.cacheWriteTokens)
+  let input = nonNeg(usage.inputTokens)
+  const output = nonNeg(usage.outputTokens)
+  // DSH adapters report disjoint buckets (inputTokens is uncached input only).
+  // Only treat cacheReadTokens as already folded into inputTokens when an explicit totalTokens proves it.
+  if (usage.totalTokens === undefined || usage.totalTokens >= input + output + cached + cacheWrite) {
+    input += cached + cacheWrite
+  }
   const tokens = input + output
   const override = overrides[model] ?? Object.entries(overrides).find(([id]) => id.toLowerCase() === model.toLowerCase())?.[1]
   if (override !== undefined) {

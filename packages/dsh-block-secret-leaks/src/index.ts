@@ -148,10 +148,12 @@ export function apply(ctx: Context, config: Config): void {
       }
     })
 
-  const decide = (cfg: Config, key: string, target: string, reasons: Array<{ detail: string; fix: string }>, next: () => Promise<PreToolDecision>): Promise<PreToolDecision> | PreToolDecision => {
+  const decide = async (cfg: Config, key: string, target: string, reasons: Array<{ detail: string; fix: string }>, next: () => Promise<PreToolDecision>): Promise<PreToolDecision> => {
     if (reasons.length === 0) return next()
     const text = denialText(target, reasons, cfg.allowIdenticalRetry)
     if (cfg.mode === 'ask') {
+      const downstream = await next()
+      if (downstream.kind === 'deny' || downstream.kind === 'cancel') return downstream
       return { kind: 'ask', reason: text, displayReason: { en: `This would expose a secret: ${reasons.map(r => r.detail).join('; ')}.` } }
     }
     if (cfg.allowIdenticalRetry) remember(key)

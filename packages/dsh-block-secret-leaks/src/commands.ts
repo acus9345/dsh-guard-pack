@@ -41,7 +41,7 @@ const GREPPERS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'select-s
 const ENV_PS_READERS = new Set(['get-childitem', 'gci', 'ls', 'dir', 'get-item', 'gi', 'get-content', 'gc', 'cat', 'type'])
 const COPIERS = new Set(['cp', 'copy', 'copy-item', 'cpi', 'mv', 'move', 'move-item', 'mi', 'rsync', 'scp', 'install', 'xcopy', 'robocopy'])
 const UPLOADERS = new Set(['curl', 'wget', 'http', 'https', 'xh', 'invoke-webrequest', 'iwr', 'invoke-restmethod', 'irm'])
-const PRINTERS = new Set(['echo', 'printf', 'print', 'write-output', 'write-host', 'write-information', 'echo.exe', 'say'])
+const PRINTERS = new Set(['echo', 'printf', 'print', 'write-output', 'write-host', 'write-information', 'write-warning', 'write-error', 'echo.exe', 'say'])
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'pwsh', 'powershell', 'pwsh.exe', 'powershell.exe', 'cmd', 'cmd.exe'])
 const PS_SHELLS = new Set(['pwsh', 'powershell', 'pwsh.exe', 'powershell.exe'])
 /** A reader piped into one of these only sees variable names. */
@@ -55,6 +55,153 @@ const VALUE_STRIPPERS = [
 ]
 
 const lower = (s: string): string => s.toLowerCase().replace(/^.*[\\/]/, '')
+const writesToFile = (cmd: SimpleCommand): boolean =>
+  cmd.redirects.some(r => r.op === '>' || r.op === '>>' || r.op === '&>')
+
+function isValueStripper(cmd: SimpleCommand, dialect: ShellDialect, envOnly: boolean): boolean {
+  const name = lower(cmd.argv[0] ?? '')
+  if (name === 'cut' && cmd.argv.includes('--complement')) return false
+  if (VALUE_STRIPPERS.some(re => re.test(cmd.text))) return true
+  if (envOnly && dialect === 'powershell') {
+    if (name === 'select-object' || name === 'select') {
+      const cols = cmd.argv.slice(1).filter(a => !/^(?:-property|-expandproperty|-expand|--)$/i.test(a))
+      return cols.length === 1 && /^(?:name|key)$/i.test(cols[0]!)
+    }
+    if ((name === 'foreach-object' || name === 'foreach' || name === '%') && /\b(?:foreach-object|foreach|%)\s*(?:\{\s*\$_\.(?:name|key)\s*\}|(?:-\w+\s+)*(?:name|key)\b)/i.test(cmd.text)) {
+      return !/\.value\b/i.test(cmd.text)
+    }
+  }
+  return false
+}
+
+function hasDownstreamStripper(cmd: SimpleCommand, pipeline: readonly SimpleCommand[], index: number, dialect: ShellDialect, envOnly: boolean): boolean {
+  if (writesToFile(cmd) || !cmd.stdoutPiped) return false
+  for (let j = index + 1; j < pipeline.length; j++) {
+    const downstream = pipeline[j]!
+    const dName = lower(downstream.argv[0] ?? '')
+    if (UPLOADERS.has(dName) || dName === 'tee') return false
+    if (isValueStripper(downstream, dialect, envOnly)) return true
+    if (writesToFile(downstream) || !downstream.stdoutPiped) return false
+  }
+  return false
+}
+
+const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
+  env: new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']),
+  exec: new Set(['-a']),
+  sudo: new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-r', '--role', '-t', '--type', '-C', '--close-from', '-D', '--chdir', '-R', '--chroot', '-T', '--command-timeout', '-U', '--other-user']),
+  nice: new Set(['-n', '--adjustment']),
+  timeout: new Set(['-s', '--signal', '-k', '--kill-after']),
+  stdbuf: new Set(['-i', '--input', '-o', '--output', '-e', '--error']),
+}
+
+/** Strip transparent command prefixes (`env VAR=1 ...`, `sudo ...`, `nohup ...`, `timeout 5 ...`) to expose the real command. */
+function unwrapPrefix(argv: readonly string[], dialect: ShellDialect): string[] {
+  let cur = [...argv]
+  for (let depth = 0; depth < 8 && cur.length > 0; depth++) {
+    const name = lower(cur[0]!)
+    if (dialect !== 'posix') break
+    if (name === 'command' && cur.slice(1).some(a => a === '-v' || a === '-V')) break
+    if (!['env', 'command', 'exec', 'sudo', 'nohup', 'time', 'nice', 'timeout', 'stdbuf'].includes(name)) break
+    const takesVal = WRAPPER_VALUE_FLAGS[name]
+    const allowEnvAssign = name === 'env' || name === 'sudo'
+    let i = 1
+    while (i < cur.length) {
+      const a = cur[i]!
+      if (a === '--') { i++; break }
+      if (a.startsWith('-')) {
+        if (takesVal?.has(a) && i + 1 < cur.length) { i += 2; continue }
+        i++
+        continue
+      }
+      if (allowEnvAssign && /^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) { i++; continue }
+      break
+    }
+    if (name === 'timeout' && i < cur.length) i++
+    if (i >= cur.length) break
+    cur = cur.slice(i)
+  }
+  return cur
+}
+
+const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--exec-path', '--config-env'])
+
+function gitSubcommand(args: readonly string[]): { sub: string; rest: string[] } | undefined {
+  let i = 0
+  while (i < args.length) {
+    const a = args[i]!
+    if (a === '--') { i++; break }
+    if (a.startsWith('-')) {
+      if (GIT_VALUE_FLAGS.has(a) && i + 1 < args.length) { i += 2; continue }
+      i++
+      continue
+    }
+    return { sub: a, rest: args.slice(i + 1) }
+  }
+  return undefined
+}
+
+/** Extract inner commands from `$(...)` (POSIX + PowerShell) and backticks (POSIX) outside literal single quotes. */
+function extractSubstitutions(command: string, dialect: ShellDialect): string[] {
+  const out: string[] = []
+  const esc = dialect === 'powershell' ? '`' : '\\'
+  let inDouble = false
+  let i = 0
+  while (i < command.length) {
+    const ch = command[i]!
+    if (ch === esc && i + 1 < command.length) { i += 2; continue }
+    if (!inDouble && ch === "'") {
+      const end = command.indexOf("'", i + 1)
+      i = end === -1 ? command.length : end + 1
+      continue
+    }
+    if (!inDouble && ch === '#' && (i === 0 || /\s/.test(command[i - 1]!))) {
+      const end = command.indexOf('\n', i)
+      i = end === -1 ? command.length : end + 1
+      continue
+    }
+    if (ch === '"') { inDouble = !inDouble; i++; continue }
+    if (dialect === 'posix' && ch === '`') {
+      let j = i + 1
+      while (j < command.length && command[j] !== '`') {
+        if (command[j] === '\\' && j + 1 < command.length) j += 2
+        else j++
+      }
+      if (j < command.length) {
+        const inner = command.slice(i + 1, j)
+        out.push(inner, ...extractSubstitutions(inner, dialect))
+        i = j + 1
+        continue
+      }
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      let depth = 1
+      let j = i + 2
+      let subDouble = false
+      while (j < command.length && depth > 0) {
+        const c = command[j]!
+        if (c === esc && j + 1 < command.length) { j += 2; continue }
+        if (!subDouble && c === "'") {
+          const end = command.indexOf("'", j + 1)
+          j = end === -1 ? command.length : end + 1
+          continue
+        }
+        if (c === '"') { subDouble = !subDouble; j++; continue }
+        if (!subDouble && c === '(') depth++
+        else if (!subDouble && c === ')') depth--
+        j++
+      }
+      if (depth === 0) {
+        const inner = command.slice(i + 2, j - 1)
+        out.push(inner, ...extractSubstitutions(inner, dialect))
+        i = j
+        continue
+      }
+    }
+    i++
+  }
+  return out
+}
 
 /**
  * Analyze a command line.
@@ -82,47 +229,75 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
   }
 
   const visit = (cmd: SimpleCommand, dialect: ShellDialect, pipeline: readonly SimpleCommand[], index: number): void => {
-    const [first, ...args] = cmd.argv
+    const unwrapped = unwrapPrefix(cmd.argv, dialect)
+    const [first, ...args] = unwrapped
     if (first === undefined) return
     const name = lower(first)
 
-    // Nested shells: `bash -c "..."`, `bash -lc "..."`, `pwsh -Command "..."`.
+    const inputSecrets = cmd.redirects.filter(r => (r.op === '<' || r.op === '<&') && options.isSecretFile(r.target)).map(r => r.target)
+    const reportInputSecrets = (): void => {
+      if (inputSecrets.length > 0 && !hasDownstreamStripper(cmd, pipeline, index, dialect, false)) {
+        add({
+          rule: 'read-secret-file',
+          detail: `prints ${inputSecrets.join(', ')}, which holds secrets`,
+          fix: `to see which variables exist without their values, run \`${dialect === 'powershell' ? `(Get-Content ${inputSecrets[0]}) -replace '=.*', '='` : `cut -d= -f1 ${inputSecrets[0]}`}\`, or ask the user about the value you need`,
+        })
+      }
+    }
+
+    // Nested shells and eval/iex: `bash -c "..."`, `bash -lc "..."`, `pwsh -Command "..."`, `eval "..."`.
     if (SHELLS.has(name)) {
       const isPs = PS_SHELLS.has(name)
       const flagRe = isPs ? /^(?:-c|-command|-commandwithargs)$/i : name.startsWith('cmd') ? /^\/c$/i : /^-[a-z]*c$/
       const flag = args.findIndex(a => flagRe.test(a))
       if (flag >= 0 && args[flag + 1] !== undefined) {
         const nested: ShellDialect = isPs ? 'powershell' : 'posix'
-        const innerCmds = splitCommands(args.slice(flag + 1).join(' '), nested)
+        const innerRaw = args.slice(flag + 1).join(' ')
+        const innerCmds = splitCommands(innerRaw, nested)
         for (let i = 0; i < innerCmds.length; i++) visit(innerCmds[i]!, nested, innerCmds, i)
+        for (const sub of extractSubstitutions(innerRaw, nested)) {
+          const subCmds = splitCommands(sub, nested)
+          for (let i = 0; i < subCmds.length; i++) visit(subCmds[i]!, nested, subCmds, i)
+        }
       }
+      reportInputSecrets()
+      return
+    }
+    if ((dialect === 'posix' && name === 'eval' || dialect === 'powershell' && (name === 'iex' || name === 'invoke-expression')) && args.length > 0) {
+      const innerRaw = args.join(' ')
+      const innerCmds = splitCommands(innerRaw, dialect)
+      for (let i = 0; i < innerCmds.length; i++) visit(innerCmds[i]!, dialect, innerCmds, i)
+      for (const sub of extractSubstitutions(innerRaw, dialect)) {
+        const subCmds = splitCommands(sub, dialect)
+        for (let i = 0; i < subCmds.length; i++) visit(subCmds[i]!, dialect, subCmds, i)
+      }
+      reportInputSecrets()
       return
     }
 
-    const secretArgs = args.filter(a => !a.startsWith('-') && options.isSecretFile(stripRef(a)))
-    const inputSecrets = cmd.redirects.filter(r => (r.op === '<' || r.op === '<&') && options.isSecretFile(r.target)).map(r => r.target)
+    const secretArgs = args.filter(a => {
+      if (!a.startsWith('-')) return options.isSecretFile(stripRef(a))
+      const psPath = dialect === 'powershell' ? /^-(?:path|literalpath):(.+)$/i.exec(a) : null
+      return psPath !== null && options.isSecretFile(psPath[1]!)
+    })
+    const gitCmd = name === 'git' ? gitSubcommand(args) : undefined
 
-    if (READERS.has(name) || name === 'git' && args[0] === 'show' || inputSecrets.length > 0) {
-      const files = [...secretArgs, ...inputSecrets, ...(name === 'git' ? args.filter(a => /^[^-][^:]*:.+/.test(a) && options.isSecretFile(a.split(':').slice(1).join(':'))) : [])]
+    if (READERS.has(name) || gitCmd?.sub === 'show' || inputSecrets.length > 0) {
+      const gitShowFiles = gitCmd?.sub === 'show'
+        ? gitCmd.rest.filter(a => !a.startsWith('-') && a.includes(':') && options.isSecretFile(a.split(':').slice(1).join(':')))
+        : []
+      const files = [...secretArgs, ...inputSecrets, ...gitShowFiles]
       const quietRe = GREPPERS.has(name)
         ? /^(?:-q|--quiet|--silent|-c|--count|-l|--files-with-matches|-L|--files-without-match)$/i
         : /^(?:-q|--quiet|--silent)$/
       const quiet = args.some(a => quietRe.test(a))
       const inPlace = name === 'sed' && args.some(a => /^-i/.test(a) || a === '--in-place')
-      const namesOnly = name === 'cut' && /(?:^|\s)(?:-f\s*['"]?1|-f1)(?:$|[\s'"])/.test(cmd.text) && /(?:^|\s)(?:-d\s*['"]?=|-d=)/.test(cmd.text)
-      let stripped = dialect === 'powershell' && !cmd.stdoutPiped && /-replace\s+['"]=\.\*['"]/.test(cmd.text)
-      if (!stripped && cmd.stdoutPiped) {
-        for (let j = index + 1; j < pipeline.length; j++) {
-          const downstream = pipeline[j]!
-          const dName = lower(downstream.argv[0] ?? '')
-          if (UPLOADERS.has(dName)) break
-          if (VALUE_STRIPPERS.some(re => re.test(downstream.text))) {
-            stripped = true
-            break
-          }
-          if (!downstream.stdoutPiped) break
-        }
-      }
+      const namesOnly = name === 'cut'
+        && !args.includes('--complement')
+        && /(?:^|\s)(?:-f\s*['"]?1|-f1)(?:$|[\s'"])/.test(cmd.text)
+        && /(?:^|\s)(?:-d\s*['"]?=|-d=)/.test(cmd.text)
+      let stripped = dialect === 'powershell' && !cmd.stdoutPiped && !writesToFile(cmd) && /-replace\s+['"]=\.\*['"]/.test(cmd.text)
+      if (!stripped) stripped = hasDownstreamStripper(cmd, pipeline, index, dialect, false)
       if (files.length > 0 && !quiet && !inPlace && !namesOnly && !stripped) {
         add({
           rule: 'read-secret-file',
@@ -133,10 +308,22 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
     }
 
     if (COPIERS.has(name) && secretArgs.length > 0) {
+      let explicitDest: string | undefined
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]!
+        const eq = /^--target-directory=(.+)$/i.exec(a) ?? /^-(?:destination|dest):(.+)$/i.exec(a)
+        if (eq !== null) { explicitDest = eq[1]!; break }
+        if (/^(?:-t|--target-directory|-destination|-dest)$/i.test(a) && args[i + 1] !== undefined) {
+          explicitDest = args[i + 1]!
+          break
+        }
+      }
       const positional = args.filter(a => !a.startsWith('-'))
-      const dest = positional.at(-1)
+      const dest = explicitDest ?? positional.at(-1)
       const remote = dest !== undefined && /^[^/\\]*[^/\\:]:/.test(dest) && !/^[a-z]:[\\/]/i.test(dest)
-      const sources = positional.slice(0, -1).filter(a => options.isSecretFile(stripRef(a)))
+      const sources = explicitDest !== undefined
+        ? secretArgs.filter(a => a !== explicitDest)
+        : positional.slice(0, -1).filter(a => options.isSecretFile(stripRef(a)))
       if (dest !== undefined && sources.length > 0 && (remote || !options.isSecretFile(dest))) {
         add({
           rule: remote ? 'upload-secret-file' : 'copy-secret-file',
@@ -152,11 +339,15 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
       const uploads: string[] = []
       for (let i = 0; i < args.length; i++) {
         const a = args[i]!
-        // `-d @.env`, `-d@.env`, `--data-binary @.env`, `-F file=@.env`
-        const at = /^(?:-[a-zA-Z]|[^=@]*=)?@([^;&|\s]+)$/.exec(a)
+        // `-d @.env`, `-d@.env`, `--data-binary @.env`, `-F file=@.env;type=text/plain`, `-F field=<.env`
+        const at = /^(?:(?:-[a-zA-Z]|[^=@<]*=)?@|[^=@<]*=<)([^;&|\s]+)/.exec(a)
         if (at !== null && options.isSecretFile(at[1]!)) uploads.push(at[1]!)
-        const eq = /^--(?:upload-file|post-file|body-file)=([^;&|\s]+)$/i.exec(a)
+        const eq = /^(?:--(?:upload-file|post-file|body-file)=|-(?:infile|upload-file|post-file|body-file):)([^;&|\s]+)$/i.exec(a)
         if (eq !== null && options.isSecretFile(eq[1]!)) uploads.push(eq[1]!)
+        if (/^-T(.+)$/.test(a)) {
+          const target = a.slice(2)
+          if (options.isSecretFile(target)) uploads.push(target)
+        }
         // `-T .env`, `--upload-file .env`, `-InFile .env`
         const next = args[i + 1]
         if (/^(?:-T|--upload-file|-infile|--post-file|--body-file)$/i.test(a) && next !== undefined && options.isSecretFile(next)) uploads.push(next)
@@ -172,9 +363,9 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
       name === 'set' && args.length === 0 && dialect === 'posix' ||
       name === 'export' && (args.length === 0 || args.every(a => a === '-p')) ||
       name === 'declare' && args.length > 0 && args.every(a => /^-[a-z]*[xp][a-z]*$/.test(a)) ||
-      ['get-childitem', 'gci', 'ls', 'dir', 'get-item', 'gi'].includes(name) && args.some(a => /^env:\\?\*?$/i.test(a)) ||
+      ENV_PS_READERS.has(name) && args.some(a => /^env:\\?(?:\*|.*[*?])$/i.test(a) || /^env:\\?$/i.test(a)) ||
       /\[(?:system\.)?environment\]::getenvironmentvariables\(/i.test(cmd.text)
-    if (dumpsAll) {
+    if (dumpsAll && !hasDownstreamStripper(cmd, pipeline, index, dialect, true)) {
       add({
         rule: 'dump-env',
         detail: 'prints every environment variable, including secrets',
@@ -184,7 +375,7 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
       })
     }
     if (name === 'printenv' && args.some(a => !a.startsWith('-') && isSecretVar(a))) {
-      const vars = args.filter(a => isSecretVar(a))
+      const vars = args.filter(a => !a.startsWith('-') && isSecretVar(a))
       add({ rule: 'echo-secret-var', detail: `prints ${vars.join(', ')}`, fix: `check that it is set without printing it: \`[ -n "$${vars[0]}" ] && echo set\`` })
     }
     if (dialect === 'powershell' && ENV_PS_READERS.has(name)) {
@@ -197,9 +388,14 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
     }
 
     // Printing secret variables.
-    const printed = PRINTERS.has(name) || /^\$env:/i.test(first)
+    const printed = PRINTERS.has(name)
+      || /^\$\{?env:/i.test(first)
+      || dialect === 'powershell' && !first.startsWith('[') && args[0] !== '=' && /\$\{?env:/i.test(first)
     if (printed) {
-      const vars = secretVars(cmd.text, isSecretVar)
+      const psNestedEnv = dialect === 'powershell'
+        ? args.map(a => /^env:\\?([A-Za-z_][A-Za-z0-9_]*)$/i.exec(a)?.[1]).filter((v): v is string => v !== undefined && isSecretVar(v))
+        : []
+      const vars = [...new Set([...secretVars(cmd.text, isSecretVar), ...psNestedEnv])]
       if (vars.length > 0) {
         add({
           rule: 'echo-secret-var',
@@ -212,13 +408,13 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
     }
 
     // Committing secrets.
-    if (name === 'git' && (args[0] === 'add' || args[0] === 'commit' || args[0] === 'stage')) {
-      const rest = args.slice(1)
+    if (gitCmd !== undefined && (gitCmd.sub === 'add' || gitCmd.sub === 'commit' || gitCmd.sub === 'stage')) {
+      const rest = gitCmd.rest
       const forced = rest.includes('-f') || rest.includes('--force')
       const explicit = rest.filter(a => !a.startsWith('-') && options.isSecretFile(a))
       const all =
-        (args[0] === 'add' || args[0] === 'stage') && rest.some(a => a === '-A' || a === '--all' || a === '.' || a === ':/' || a === '*' || a === '-u' || a === '--update') ||
-        args[0] === 'commit' && rest.some(a => /^-[a-zA-Z]*a[a-zA-Z]*$/.test(a) || a === '--all')
+        (gitCmd.sub === 'add' || gitCmd.sub === 'stage') && rest.some(a => a === '-A' || a === '--all' || a === '.' || a === ':/' || a === '*' || a === '-u' || a === '--update') ||
+        gitCmd.sub === 'commit' && rest.some(a => /^-[a-zA-Z]*a[a-zA-Z]*$/.test(a) || a === '--all')
       const staged = all && options.stageable ? options.stageable().filter(p => options.isSecretFile(p)) : []
       const hits = [...new Set([...explicit, ...staged])]
       if (hits.length > 0) {
@@ -239,6 +435,10 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
 
   const cmds = splitCommands(command, options.dialect)
   for (let i = 0; i < cmds.length; i++) visit(cmds[i]!, options.dialect, cmds, i)
+  for (const sub of extractSubstitutions(command, options.dialect)) {
+    const subCmds = splitCommands(sub, options.dialect)
+    for (let i = 0; i < subCmds.length; i++) visit(subCmds[i]!, options.dialect, subCmds, i)
+  }
   return findings
 }
 

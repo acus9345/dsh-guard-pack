@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-cost-cap",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "DeepSeek Harness plugin that caps what one session may spend on model calls. Tracks real token usage and prices, warns the model as the cap nears, and stops or asks before going over.",
   "license": "MIT",
   "author": "acus9345",

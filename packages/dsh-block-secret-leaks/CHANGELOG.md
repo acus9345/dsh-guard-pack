@@ -2,10 +2,20 @@
 
 All notable changes to this package are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-07
+
+### Fixed
+- Allow dump-env name-only pipelines, analyze $(...)/backticks/wrappers/redirections/git/COPIERS/UPLOADERS/PowerShell env reads, and preserve downstream deny in ask mode.
+
 ## [0.1.1] - 2026-11-25
 
 ### Fixed
 - Fix quiet-flag and cut -f1,2 pipeline bypasses, PowerShell env: reads, bash -lc, **/.aws/credentials matching, and glob/path normalization.
+
+## [0.1.2] - 2026-12-07
+
+### Fixed
+- Allow dump-env name-only pipelines, analyze $(...)/backticks/wrappers/redirections/git/COPIERS/UPLOADERS/PowerShell env reads, and preserve downstream deny in ask mode.
 
 ## [0.1.0] - 2026-10-18
 

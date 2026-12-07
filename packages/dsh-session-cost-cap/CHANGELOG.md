@@ -2,10 +2,20 @@
 
 All notable changes to this package are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-07
+
+### Fixed
+- Count disjoint cacheReadTokens and cacheWriteTokens when totalTokens is omitted, and preserve stricter downstream pre-execute decisions in ask mode.
+
 ## [0.1.1] - 2026-11-25
 
 ### Fixed
 - Fix aborted-before-dispatch approval handling and cacheReadTokens accounting when totalTokens is omitted.
+
+## [0.1.2] - 2026-12-07
+
+### Fixed
+- Count disjoint cacheReadTokens and cacheWriteTokens when totalTokens is omitted, and preserve stricter downstream pre-execute decisions in ask mode.
 
 ## [0.1.0] - 2026-10-18
 

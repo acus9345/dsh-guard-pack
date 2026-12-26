@@ -3,7 +3,7 @@
  * is set up for it (a config file, or the language's standard tool) and the
  * tool is installed locally or on PATH; nothing is ever downloaded.
  */
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -116,6 +116,16 @@ export function onPath(name: string): boolean {
   return resolveOnPath(name) !== undefined
 }
 
+/** The Rust edition of the closest crate, following `edition.workspace = true` up to the workspace's Cargo.toml. */
+function cargoEdition(dirs: readonly string[]): string {
+  const own = /^\s*edition\s*=\s*"(\d{4})"/m
+  const manifests = dirs.map(d => readText(join(d, 'Cargo.toml'))).filter(text => text !== '')
+  const crate = manifests[0] ?? ''
+  const inherited = /^\s*edition\s*(?:\.\s*workspace\s*=\s*true|=\s*\{\s*workspace\s*=\s*true\s*\})/m.test(crate)
+  const source = inherited ? manifests.find(text => /^\s*\[workspace\.package\]/m.test(text)) ?? '' : crate
+  return own.exec(inherited ? source.slice(source.indexOf('[workspace.package]')) : source)?.[1] ?? '2021'
+}
+
 /**
  * Decide which formatter, if any, should run on a file.
  * @param absFile - absolute path of the edited file.
@@ -187,8 +197,7 @@ export function planFor(
     const crate = dirs.find(d => existsSync(join(d, 'Cargo.toml')))
     const bin = crate !== undefined ? resolveOnPath('rustfmt') : undefined
     if (crate !== undefined && bin !== undefined) {
-      const edition = /^\s*edition\s*=\s*"(\d{4})"/m.exec(readText(join(crate, 'Cargo.toml')))?.[1] ?? '2021'
-      return { formatter: 'rustfmt', file: bin, args: ['--edition', edition, absFile], cwd: crate }
+      return { formatter: 'rustfmt', file: bin, args: ['--edition', cargoEdition(dirs), absFile], cwd: crate }
     }
     return undefined
   }
@@ -212,6 +221,20 @@ export interface Outcome {
   output: string
 }
 
+/** Kill a shell and everything it started. */
+function killTree(child: ChildProcess): void {
+  if (child.pid === undefined) return
+  if (process.platform === 'win32') {
+    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill())
+    return
+  }
+  try {
+    process.kill(-child.pid, 'SIGKILL')
+  } catch {
+    child.kill('SIGKILL')
+  }
+}
+
 /**
  * Run a plan and compare the file before and after.
  * @param plan - from {@link planFor}.
@@ -226,12 +249,22 @@ export async function runPlan(plan: Plan, absFile: string, timeoutMs: number): P
       ? [plan.file, ...plan.args].map(a => `"${a.replace(/"/g, '\\"')}"`).join(' ')
       : undefined)
     if (shellCmd !== undefined) {
-      const child = spawn(shellCmd, { cwd: plan.cwd, shell: true, windowsHide: true, timeout: timeoutMs })
+      const child = spawn(shellCmd, { cwd: plan.cwd, shell: true, windowsHide: true, detached: process.platform !== 'win32' })
       let output = ''
+      // Killing the shell alone leaves the formatter running with the pipes open, and `close` would wait for it.
+      const timer = setTimeout(() => {
+        killTree(child)
+        child.stdout.destroy()
+        child.stderr.destroy()
+        finish(null, `timed out after ${timeoutMs} ms\n${output}`)
+      }, timeoutMs)
       child.stdout.on('data', (d: Buffer) => { output += d.toString() })
       child.stderr.on('data', (d: Buffer) => { output += d.toString() })
-      child.on('error', e => finish(-1, e.message))
-      child.on('close', (code, signal) => finish(code, output.trim() || (code === null ? (signal === 'SIGTERM' ? `timed out after ${timeoutMs} ms` : `terminated by ${signal ?? 'signal'}`) : '')))
+      child.on('error', e => { clearTimeout(timer); finish(-1, e.message) })
+      child.on('close', (code, signal) => {
+        clearTimeout(timer)
+        finish(code, output.trim() || (code === null ? `terminated by ${signal ?? 'signal'}` : ''))
+      })
       return
     }
     execFile(plan.file, plan.args, { cwd: plan.cwd, timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {

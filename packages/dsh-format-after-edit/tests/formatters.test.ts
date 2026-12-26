@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { lineDiff, planFor, resolveOnPath, runPlan } from '../src/formatters.ts'
@@ -144,6 +144,41 @@ test('custom formatter preserves $ in filenames and resolveOnPath ignores direct
     assert.ok(plan?.shell?.includes('$page.ts'), `expected literal $page.ts in: ${plan?.shell}`)
     process.env.PATH = join(ws, 'bin')
     assert.equal(resolveOnPath('fakefmt'), undefined)
+  } finally {
+    process.env.PATH = prevPath
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('a custom formatter that hangs is stopped at the timeout, with everything it started', async () => {
+  const ws = workspace({ 'a.php': '', 'hang.mjs': "import { writeFileSync } from 'node:fs'\nsetTimeout(() => writeFileSync('survived', ''), 4000)\n" })
+  try {
+    const started = Date.now()
+    // `&& echo` keeps the shell alive as a parent on every platform.
+    const outcome = await runPlan({ formatter: 'custom', file: '', args: [], shell: 'node hang.mjs && echo done', cwd: ws }, join(ws, 'a.php'), 1000)
+    assert.ok(Date.now() - started < 3500, `took ${Date.now() - started} ms`)
+    assert.equal(outcome.status, 'failed')
+    assert.match(outcome.output, /timed out after 1000 ms/)
+    await new Promise(r => setTimeout(r, 4500 - (Date.now() - started)))
+    assert.equal(existsSync(join(ws, 'survived')), false)
+  } finally {
+    rmSync(ws, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('rustfmt gets the edition a crate inherits from its workspace', () => {
+  const ws = workspace({
+    'Cargo.toml': '[workspace]\nmembers = ["a", "b", "c"]\n\n[workspace.package]\nedition = "2024"\n',
+    'a/Cargo.toml': '[package]\nname = "a"\nedition.workspace = true\n',
+    'b/Cargo.toml': '[package]\nname = "b"\nedition = { workspace = true }\n',
+    'c/Cargo.toml': '[package]\nname = "c"\nedition = "2018"\n',
+    'bin/rustfmt': '',
+  })
+  const prevPath = process.env.PATH
+  try {
+    process.env.PATH = join(ws, 'bin')
+    const edition = (crate: string) => planFor(join(ws, crate, 'src/lib.rs'), ws, ALL)?.args[1]
+    assert.deepEqual(['a', 'b', 'c'].map(edition), ['2024', '2024', '2018'])
   } finally {
     process.env.PATH = prevPath
     rmSync(ws, { recursive: true, force: true })

@@ -2,6 +2,12 @@
 
 All notable changes to this package are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- A custom formatter that hangs is stopped at `timeoutMs` together with the processes it started. Before, the edit waited until the formatter ended by itself.
+- rustfmt gets the edition a crate inherits with `edition.workspace = true`, not 2021.
+
 ## [0.1.2] - 2026-12-07
 
 ### Fixed

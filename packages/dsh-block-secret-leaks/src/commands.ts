@@ -47,12 +47,72 @@ const PS_SHELLS = new Set(['pwsh', 'powershell', 'pwsh.exe', 'powershell.exe'])
 /** A reader piped into one of these only sees variable names. */
 const VALUE_STRIPPERS = [
   /\bcut\s+(?:-d\s*['"]?=['"]?\s+-f\s*['"]?1(?:$|[\s'"])|-f\s*['"]?1(?:$|[\s'"])\s+-d\s*['"]?=)/,
-  /\bsed\s+-?E?\s*['"]s\/=\.\*\/\//,
+  /\bsed\s+-?E?\s*['"]s\/=\.\*\/(?:\/|[^/&\\;]*\/g?['"])/,
   /-replace\s+['"]=\.\*['"]/,
   /\.Split\(\s*['"]=['"]\s*\)\[0\]/,
   /-split\s+['"]=['"]\s*\)\[0\]/,
   /\bawk\s+-F\s*['"]?=['"]?\s+['"]\{\s*print\s+\$1\s*\}['"]/,
 ]
+
+/** Readers whose first operand is a pattern, filter or script, with the options that take values (and how many). */
+const PATTERN_FIRST: Record<string, Readonly<Record<string, number>>> = {
+  jq: { '--arg': 2, '--argjson': 2, '--indent': 1, '-L': 1 },
+  yq: { '--indent': 1, '-I': 1, '-o': 1, '-p': 1 },
+  sed: { '-l': 1 },
+  awk: { '-F': 1, '-v': 1 },
+  gawk: { '-F': 1, '-v': 1 },
+  'select-string': { '-context': 1, '-encoding': 1, '-include': 1, '-exclude': 1 },
+  sls: { '-context': 1, '-encoding': 1, '-include': 1, '-exclude': 1 },
+  findstr: {},
+}
+const GREP_VALUES: Readonly<Record<string, number>> = {
+  '-A': 1, '-B': 1, '-C': 1, '-m': 1, '-d': 1, '-g': 1, '-t': 1, '-T': 1, '-j': 1,
+  '--after-context': 1, '--before-context': 1, '--context': 1, '--max-count': 1, '--glob': 1, '--iglob': 1, '--type': 1, '--include': 1, '--exclude': 1, '--exclude-dir': 1,
+}
+
+/** The arguments of a reader that may be files: `process.env` in `grep process.env src` is a pattern. */
+function fileArgs(name: string, args: readonly string[]): string[] {
+  const values = Object.hasOwn(PATTERN_FIRST, name) ? PATTERN_FIRST[name]! : GREPPERS.has(name) ? GREP_VALUES : undefined
+  if (values === undefined) return [...args]
+  const ps = name === 'select-string' || name === 'sls'
+  // Options that hold the pattern themselves, so every operand is a file.
+  const inline = ps ? /^-pattern(?=$|:)/i
+    : name === 'findstr' ? /^\/[cg]:/i
+    : name === 'awk' || name === 'gawk' ? /^(?:-f|--file)/
+    : name === 'jq' || name === 'yq' ? /^(?:-f|--from-file)/
+    : /^(?:-[abchHilLnoqrsuvwxyzEFGPRUVZ]*[ef]|(?:--regexp|--expression|--file)(?=$|=))/
+  const out: string[] = []
+  let pattern = false
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    const option = ps ? a.toLowerCase() : a
+    const held = inline.exec(a)?.[0]
+    if (held !== undefined) {
+      pattern = true
+      // `-e KEY` holds it in the next word, `-eKEY` and `--regexp=KEY` in this one.
+      if (held === a && name !== 'findstr') i++
+    } else if (Object.hasOwn(values, option)) i += values[option]!
+    else out.push(a)
+  }
+  if (pattern) return out
+  const first = out.findIndex((a, i) => !a.startsWith('-') && !(name === 'findstr' && a.startsWith('/')) && !(name === 'yq' && /^(?:e|ea|eval|eval-all)$/.test(a))
+    // `-Path .env` before the pattern names the file.
+    && !(ps && /^-(?:path|literalpath)$/i.test(out[i - 1] ?? '')))
+  return out.filter((_, i) => i !== first)
+}
+
+/** Does a grep-like command only answer yes/no, a count or file names? */
+function isQuietGrep(name: string, args: readonly string[]): boolean {
+  if (name === 'select-string' || name === 'sls') return args.some(a => /^-q(?:uiet)?$/i.test(a))
+  // Short options may be combined (`-qE`, `-iq`), but not after one that takes a value (`-eq`). In rg, -L follows links.
+  const short = name === 'rg' ? /^-[abhHinosuvwxzFPSUN0]*[qcl]/ : /^-[abhHinorsuvwxyzEFGPRUVZ]*[qclL]/
+  return args.some(a => short.test(a) || /^--(?:quiet|silent|count|count-matches|files-with-matches|files-without-match)$/.test(a))
+}
+
+/** `text` without its single-quoted parts, where `$NAME` is not expanded. */
+function withoutLiterals(text: string): string {
+  return text.replace(/"(?:[^"\\`]|[\\`][\s\S])*"|'[^']*'/g, m => (m.startsWith("'") ? "''" : m))
+}
 
 const lower = (s: string): string => s.toLowerCase().replace(/^.*[\\/]/, '')
 const writesToFile = (cmd: SimpleCommand): boolean =>
@@ -86,6 +146,9 @@ function hasDownstreamStripper(cmd: SimpleCommand, pipeline: readonly SimpleComm
   return false
 }
 
+/** Shell keywords that may stand before a command: `then cat .env`. */
+const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{'])
+
 const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
   env: new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']),
   exec: new Set(['-a']),
@@ -101,6 +164,7 @@ function unwrapPrefix(argv: readonly string[], dialect: ShellDialect): string[] 
   for (let depth = 0; depth < 8 && cur.length > 0; depth++) {
     const name = lower(cur[0]!)
     if (dialect !== 'posix') break
+    if (KEYWORDS.has(name)) { cur = cur.slice(1); continue }
     if (name === 'command' && cur.slice(1).some(a => a === '-v' || a === '-V')) break
     if (!['env', 'command', 'exec', 'sudo', 'nohup', 'time', 'nice', 'timeout', 'stdbuf'].includes(name)) break
     const takesVal = WRAPPER_VALUE_FLAGS[name]
@@ -125,6 +189,9 @@ function unwrapPrefix(argv: readonly string[], dialect: ShellDialect): string[] 
 }
 
 const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--exec-path', '--config-env'])
+
+/** `git commit` options whose value is not a path to commit. */
+const GIT_COMMIT_TEXT = /^(?:-[a-zA-Z]*[mFCct]|--(?:message|file|author|date|template|fixup|squash|reuse-message|reedit-message|trailer|cleanup))$/
 
 function gitSubcommand(args: readonly string[]): { sub: string; rest: string[] } | undefined {
   let i = 0
@@ -204,6 +271,32 @@ function extractSubstitutions(command: string, dialect: ShellDialect): string[] 
 }
 
 /**
+ * Bodies of PowerShell script blocks (`if (...) { ... }`, `ForEach-Object { ... }`), which hold commands of
+ * their own. Hashtables, `${...}` and blocks whose result is assigned are left out.
+ */
+function extractScriptBlocks(command: string): string[] {
+  const out: string[] = []
+  const open: Array<{ start: number; skip: boolean }> = []
+  let statement = 0
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+    if (ch === '`') i++
+    else if (ch === "'") i = command.indexOf("'", i + 1) === -1 ? command.length : command.indexOf("'", i + 1)
+    else if (ch === '"') {
+      for (i++; i < command.length && command[i] !== '"'; i++) if (command[i] === '`') i++
+    } else if (ch === '{') {
+      const skip = /[$@]/.test(command[i - 1] ?? '') || /^\s*\$[\w:.]+\s*\+?=/.test(command.slice(statement, i)) || (open.at(-1)?.skip ?? false)
+      open.push({ start: i + 1, skip })
+      statement = i + 1
+    } else if (ch === '}') {
+      const block = open.pop()
+      if (block !== undefined && !block.skip) out.push(command.slice(block.start, i))
+    } else if (ch === ';' || ch === '\n') statement = i + 1
+  }
+  return out
+}
+
+/**
  * Analyze a command line.
  * @param command - raw command text.
  * @param options - dialect, secret-file test, known secrets.
@@ -212,6 +305,8 @@ function extractSubstitutions(command: string, dialect: ShellDialect): string[] 
 export function analyzeCommand(command: string, options: AnalyzeOptions): CommandFinding[] {
   const disabled = new Set(options.disabledRules ?? [])
   const isSecretVar = options.isSecretVar ?? isSecretName
+  // `.env*` expands to .env, `.env.example*` does not.
+  const isSecretArg = (path: string): boolean => options.isSecretFile(path.replace(/[*?]+$/, ''))
   const findings: CommandFinding[] = []
   const add = (f: CommandFinding): void => {
     if (!disabled.has(f.rule) && !findings.some(x => x.rule === f.rule && x.detail === f.detail)) findings.push(f)
@@ -275,8 +370,8 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
       return
     }
 
-    const secretArgs = args.filter(a => {
-      if (!a.startsWith('-')) return options.isSecretFile(stripRef(a))
+    const secretArgs = fileArgs(name, args).filter(a => {
+      if (!a.startsWith('-')) return isSecretArg(stripRef(a))
       const psPath = dialect === 'powershell' ? /^-(?:path|literalpath):(.+)$/i.exec(a) : null
       return psPath !== null && options.isSecretFile(psPath[1]!)
     })
@@ -287,17 +382,14 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
         ? gitCmd.rest.filter(a => !a.startsWith('-') && a.includes(':') && options.isSecretFile(a.split(':').slice(1).join(':')))
         : []
       const files = [...secretArgs, ...inputSecrets, ...gitShowFiles]
-      const quietRe = GREPPERS.has(name)
-        ? /^(?:-q|--quiet|--silent|-c|--count|-l|--files-with-matches|-L|--files-without-match)$/i
-        : /^(?:-q|--quiet|--silent)$/
-      const quiet = args.some(a => quietRe.test(a))
+      const quiet = GREPPERS.has(name) ? isQuietGrep(name, args) : args.some(a => /^(?:-q|--quiet|--silent)$/.test(a))
       const inPlace = name === 'sed' && args.some(a => /^-i/.test(a) || a === '--in-place')
       const namesOnly = name === 'cut'
         && !args.includes('--complement')
         && /(?:^|\s)(?:-f\s*['"]?1|-f1)(?:$|[\s'"])/.test(cmd.text)
         && /(?:^|\s)(?:-d\s*['"]?=|-d=)/.test(cmd.text)
       let stripped = dialect === 'powershell' && !cmd.stdoutPiped && !writesToFile(cmd) && /-replace\s+['"]=\.\*['"]/.test(cmd.text)
-      if (!stripped) stripped = hasDownstreamStripper(cmd, pipeline, index, dialect, false)
+      if (!stripped) stripped = (name === 'sed' || name === 'awk') && isValueStripper(cmd, dialect, false) || hasDownstreamStripper(cmd, pipeline, index, dialect, false)
       if (files.length > 0 && !quiet && !inPlace && !namesOnly && !stripped) {
         add({
           rule: 'read-secret-file',
@@ -323,7 +415,7 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
       const remote = dest !== undefined && /^[^/\\]*[^/\\:]:/.test(dest) && !/^[a-z]:[\\/]/i.test(dest)
       const sources = explicitDest !== undefined
         ? secretArgs.filter(a => a !== explicitDest)
-        : positional.slice(0, -1).filter(a => options.isSecretFile(stripRef(a)))
+        : positional.slice(0, -1).filter(a => isSecretArg(stripRef(a)))
       if (dest !== undefined && sources.length > 0 && (remote || !options.isSecretFile(dest))) {
         add({
           rule: remote ? 'upload-secret-file' : 'copy-secret-file',
@@ -395,7 +487,7 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
       const psNestedEnv = dialect === 'powershell'
         ? args.map(a => /^env:\\?([A-Za-z_][A-Za-z0-9_]*)$/i.exec(a)?.[1]).filter((v): v is string => v !== undefined && isSecretVar(v))
         : []
-      const vars = [...new Set([...secretVars(cmd.text, isSecretVar), ...psNestedEnv])]
+      const vars = [...new Set([...secretVars(withoutLiterals(cmd.text), isSecretVar), ...psNestedEnv])]
       if (vars.length > 0) {
         add({
           rule: 'echo-secret-var',
@@ -411,7 +503,8 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
     if (gitCmd !== undefined && (gitCmd.sub === 'add' || gitCmd.sub === 'commit' || gitCmd.sub === 'stage')) {
       const rest = gitCmd.rest
       const forced = rest.includes('-f') || rest.includes('--force')
-      const explicit = rest.filter(a => !a.startsWith('-') && options.isSecretFile(a))
+      // The word after `-m` or `--author` is text, even when it ends in "process.env".
+      const explicit = rest.filter((a, i) => !a.startsWith('-') && !(gitCmd.sub === 'commit' && GIT_COMMIT_TEXT.test(rest[i - 1] ?? '')) && isSecretArg(a))
       const all =
         (gitCmd.sub === 'add' || gitCmd.sub === 'stage') && rest.some(a => a === '-A' || a === '--all' || a === '.' || a === ':/' || a === '*' || a === '-u' || a === '--update') ||
         gitCmd.sub === 'commit' && rest.some(a => /^-[a-zA-Z]*a[a-zA-Z]*$/.test(a) || a === '--all')
@@ -435,7 +528,8 @@ export function analyzeCommand(command: string, options: AnalyzeOptions): Comman
 
   const cmds = splitCommands(command, options.dialect)
   for (let i = 0; i < cmds.length; i++) visit(cmds[i]!, options.dialect, cmds, i)
-  for (const sub of extractSubstitutions(command, options.dialect)) {
+  const blocks = options.dialect === 'powershell' ? extractScriptBlocks(command) : []
+  for (const sub of [...blocks, ...extractSubstitutions(command, options.dialect)]) {
     const subCmds = splitCommands(sub, options.dialect)
     for (let i = 0; i < subCmds.length; i++) visit(subCmds[i]!, options.dialect, subCmds, i)
   }

@@ -169,3 +169,51 @@ test('Pass-2 regressions: env strippers, command substitutions, wrappers, copier
   assert.deepEqual(rules('[bool]$env:OPENAI_API_KEY', { dialect: 'powershell' }), [])
   assert.deepEqual(rules('$x = $env:OPENAI_API_KEY', { dialect: 'powershell' }), [])
 })
+
+test('patterns, filters and commit messages are not files', () => {
+  for (const c of [
+    'grep -rn "process.env" src',
+    'rg import.meta.env src',
+    "grep -rn -C 3 '.env' .gitignore",
+    'grep -rn credentials.json src',
+    'jq .key package.json',
+    "jq -r --arg a b '.secrets' x.json",
+    'yq eval .private.key values.yaml',
+    'git commit -m "Read config from process.env"',
+    'git commit -am credentials.json',
+    "echo 'curl -H \"Authorization: $API_KEY\"' > call.sh",
+  ]) assert.deepEqual(rules(c), [], c)
+  for (const c of ['Select-String process.env src/a.ts', 'Select-String -Path src/a.ts process.env', 'gci -Recurse | sls -Pattern process.env', 'git commit -m "use process.env"']) {
+    assert.deepEqual(rules(c, { dialect: 'powershell' }), [], c)
+  }
+  // The file is still seen, wherever the pattern stands.
+  for (const c of ['grep KEY .env', 'grep constructor .env', 'grep -e KEY .env', 'grep -eKEY .env', 'grep --regexp=KEY .env', 'grep -A 3 KEY .env', "sed -n -e p .env", "awk -F= '{print $2}' .env", 'jq . credentials.json', "jq -r --arg a b '.x' credentials.json"]) {
+    assert.deepEqual(rules(c), ['read-secret-file'], c)
+  }
+  for (const c of ['Select-String KEY .env', 'Select-String -Path .env -Pattern KEY', 'sls -Path .env KEY', 'findstr /i KEY .env', 'findstr /c:"A B" .env']) {
+    assert.deepEqual(rules(c, { dialect: 'powershell' }), ['read-secret-file'], c)
+  }
+  assert.deepEqual(rules('git commit -m wip .env'), ['git-add-secret'])
+})
+
+test('combined quiet flags are quiet, -C and rg -L are not', () => {
+  for (const c of ['grep -qE "^API_KEY=" .env', 'grep -iq key .env', 'grep -cE KEY .env']) assert.deepEqual(rules(c), [], c)
+  assert.deepEqual(rules('Select-String -Quiet KEY .env', { dialect: 'powershell' }), [])
+  for (const c of ['grep -C 3 KEY .env', 'rg -L KEY .env', 'grep -eq .env']) assert.deepEqual(rules(c), ['read-secret-file'], c)
+})
+
+test('commands that only show names work without a pipe too', () => {
+  for (const c of ["awk -F= '{print $1}' .env", "sed 's/=.*//' .env", "sed 's/=.*/=***/' .env"]) assert.deepEqual(rules(c), [], c)
+  assert.deepEqual(rules("sed 's/=.*/&/' .env"), ['read-secret-file'])
+})
+
+test('commands inside shell keywords, script blocks and globs are seen', () => {
+  for (const c of ['if [ -f .env ]; then cat .env; fi', 'for i in 1; do cat .env; done', '{ cat .env; }', '! cat .env', 'cat .env*']) {
+    assert.deepEqual(rules(c), ['read-secret-file'], c)
+  }
+  assert.deepEqual(rules('cp .env* public/'), ['copy-secret-file'])
+  assert.deepEqual(rules('cat .env.example*'), [])
+  const ps = { dialect: 'powershell' } as const
+  for (const c of ['if (Test-Path .env) { Get-Content .env }', 'if(Test-Path .env){Get-Content .env}', 'try { cat .env } catch { }']) assert.deepEqual(rules(c, ps), ['read-secret-file'], c)
+  for (const c of ['$h = if ($env:API_KEY) { $env:API_KEY } else { "" }', 'if ($env:API_KEY) { "set" }', 'irm https://x -Headers @{ Authorization = "Bearer $env:API_KEY" }', 'gci env: | ForEach-Object { $_.Name }']) assert.deepEqual(rules(c, ps), [], c)
+})

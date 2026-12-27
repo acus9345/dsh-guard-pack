@@ -2,7 +2,7 @@
 
 All notable changes to this package are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.3] - 2026-12-27
 
 ### Fixed
 - A custom formatter that hangs is stopped at `timeoutMs` together with the processes it started. Before, the edit waited until the formatter ended by itself.

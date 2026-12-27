@@ -2,7 +2,7 @@
 
 All notable changes to this package are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.3] - 2026-12-27
 
 ### Fixed
 - Search patterns, `jq` filters and commit messages are no longer taken for files: `grep -rn "process.env" src`, `jq .key package.json` and `git commit -m "Read config from process.env"` were refused.
